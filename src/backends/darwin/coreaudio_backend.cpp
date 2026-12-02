@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "callback_timing.h"
+#include "sanitize.h"
 
 namespace ae {
 namespace {
@@ -411,11 +412,7 @@ public:
           std::fill_n(destination, frames, 0.0f);
           continue;
         }
-        samples += source.offset;
-        for (uint32_t frame = 0; frame < frames; ++frame) {
-          const float value = samples[static_cast<size_t>(frame) * source.stride];
-          destination[frame] = std::isfinite(value) ? value : 0.0f;
-        }
+        detail::sanitize_gather(samples + source.offset, source.stride, destination, frames);
       }
       process_(state_, inputs_.data(), static_cast<uint32_t>(inputs_.size()), outputs_.data(),
                static_cast<uint32_t>(outputs_.size()), frames, frame_position_);
@@ -427,12 +424,7 @@ public:
           if (samples == nullptr) {
             continue;
           }
-          samples += target.offset;
-          const float *source = outputs_[i];
-          for (uint32_t frame = 0; frame < frames; ++frame) {
-            samples[static_cast<size_t>(frame) * target.stride] =
-                std::isfinite(source[frame]) ? source[frame] : 0.0f;
-          }
+          detail::sanitize_scatter(outputs_[i], samples + target.offset, target.stride, frames);
         }
       }
     }

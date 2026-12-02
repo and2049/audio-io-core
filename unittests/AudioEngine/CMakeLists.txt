@@ -18,6 +18,13 @@ if(AUDIO_ENGINE_ENABLE_COREAUDIO)
   audio_engine_set_warnings(AudioEngineCoreAudioTest)
   add_test(NAME AudioEngine.CoreAudio COMMAND AudioEngineCoreAudioTest)
   set_tests_properties(AudioEngine.CoreAudio PROPERTIES TIMEOUT 30)
+
+  add_executable(AudioEngineSanitizeTest Darwin/SanitizeTest.cpp)
+  target_link_libraries(AudioEngineSanitizeTest PRIVATE AudioEngineTestBackend)
+  target_compile_features(AudioEngineSanitizeTest PRIVATE cxx_std_20)
+  audio_engine_set_warnings(AudioEngineSanitizeTest)
+  add_test(NAME AudioEngine.Sanitize COMMAND AudioEngineSanitizeTest)
+  set_tests_properties(AudioEngine.Sanitize PROPERTIES TIMEOUT 30)
 endif()
 
 add_executable(AudioEngineConversionTest ConversionTest.cpp)

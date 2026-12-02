@@ -64,7 +64,9 @@ if(AUDIO_ENGINE_ENABLE_COREAUDIO)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     message(FATAL_ERROR "Core Audio requires macOS")
   endif()
-  target_sources(audio_engine PRIVATE src/backends/darwin/coreaudio_backend.cpp)
+  enable_language(ASM)
+  target_sources(audio_engine PRIVATE src/backends/darwin/coreaudio_backend.cpp
+                                      src/backends/darwin/sanitize_arm64.S)
   target_include_directories(audio_engine PRIVATE src)
   target_compile_definitions(audio_engine PRIVATE AUDIO_ENGINE_HAS_COREAUDIO=1)
   target_link_libraries(audio_engine PRIVATE "-framework CoreAudio" "-framework CoreFoundation"

@@ -11,6 +11,7 @@ string(REPLACE "\\" "\\\\" escaped_command "${command}")
 string(REPLACE "\"" "\\\"" escaped_command "${escaped_command}")
 file(WRITE "${WORK_DIR}/compile_commands.json"
   "[{\"directory\":\"${WORK_DIR}\",\"file\":\"${WORK_DIR}/fixture.cpp\",\"command\":\"${escaped_command}\"},"
+  "{\"directory\":\"${WORK_DIR}\",\"file\":\"${WORK_DIR}/routine.S\",\"command\":\"assembler -o CMakeFiles/audio_engine.dir/routine.o\"},"
   "{\"directory\":\"${WORK_DIR}\",\"file\":\"ignored.cpp\",\"command\":\"invalid-compiler -o CMakeFiles/unrelated.dir/ignored.o\"}]")
 
 execute_process(COMMAND "${CMAKE_COMMAND}"
