@@ -26,3 +26,46 @@ jobs:
       - run: cmake --preset clang-cl-release
       - run: cmake --build --preset clang-cl-release
       - run: ctest --preset clang-cl-release
+
+  release:
+    if: github.event_name == 'push'
+    needs: [macos-arm64, windows-x86_64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish a source release for a version commit
+        run: |
+          subject="$(git log -1 --format=%s)"
+          if [[ ! "$subject" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Commit subject '$subject' is not a version; nothing to release."
+            exit 0
+          fi
+          version="${subject#v}"
+          declared="$(sed -nE 's/^project\(AudioEngine VERSION ([0-9.]+) .*/\1/p' CMakeLists.txt)"
+          if [[ "$declared" != "$version" ]]; then
+            echo "::error::Commit subject is $subject but CMakeLists.txt declares version '$declared'"
+            exit 1
+          fi
+          if gh release view "$subject" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/$subject" >/dev/null; then
+            echo "$subject already exists; nothing to release."
+            exit 0
+          fi
+          archive="audio-io-core-$version.tar.gz"
+          git archive --format=tar.gz --prefix="audio-io-core-$version/" -o "$archive" HEAD
+          hash="$(sha256sum "$archive" | cut -d' ' -f1)"
+          {
+            echo "Source release of audio-io-core $version."
+            echo
+            echo '```cmake'
+            echo "FetchContent_Declare(audio_io_core"
+            echo "  URL https://github.com/$GITHUB_REPOSITORY/releases/download/$subject/$archive"
+            echo "  URL_HASH SHA256=$hash"
+            echo "  DOWNLOAD_EXTRACT_TIMESTAMP TRUE"
+            echo ")"
+            echo '```'
+          } > notes.md
+          gh release create "$subject" "$archive" --target "$GITHUB_SHA" --title "$subject" --notes-file notes.md
