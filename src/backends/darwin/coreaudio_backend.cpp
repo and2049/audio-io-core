@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -357,6 +358,9 @@ public:
       }
       return AE_ERROR_DRIVER_FAILURE;
     }
+    // Starting a device can take longer than the stall timeout, so the wait for the first
+    // callback is measured from here.
+    last_callback_.store(now());
     return AE_OK;
   }
   ae_result stop() override { return stop_owned(); }
@@ -433,7 +437,7 @@ public:
     if (elapsed > max_ticks_.load()) {
       max_ticks_.store(elapsed);
     }
-    if (frames != kUnmeasured && elapsed > kFrequency * frames / rate_.load()) {
+    if (frames != kUnmeasured && frames != 0 && elapsed > kFrequency * frames / rate_.load()) {
       overruns_.fetch_add(1);
     }
     processing_.clear(std::memory_order_release);
@@ -762,11 +766,11 @@ private:
       }
     }
     if (map.empty()) {
-      return AE_ERROR_UNSUPPORTED_CONFIGURATION;
+      return fail("channel selection", 0, AE_ERROR_UNSUPPORTED_CONFIGURATION);
     }
     for (uint32_t index : map) {
       if (index >= limit) {
-        return AE_ERROR_INVALID_ARGUMENT;
+        return fail("channel index", index, AE_ERROR_INVALID_ARGUMENT);
       }
       const uint32_t channel = base + index;
       const auto stream =
@@ -914,7 +918,7 @@ private:
     uint32_t rate = request.sample_rate == 0 ? caps.info.current_sample_rate : request.sample_rate;
     if (!supports(shape.ranges, rate)) {
       if (!request.allow_adjustment) {
-        return AE_ERROR_UNSUPPORTED_CONFIGURATION;
+        return fail("sample rate request", rate, AE_ERROR_UNSUPPORTED_CONFIGURATION);
       }
       rate = caps.info.current_sample_rate;
     }
@@ -941,7 +945,7 @@ private:
         request.frames_per_block == 0 ? caps.info.preferred_frames : request.frames_per_block;
     if (frames < caps.info.min_frames || frames > caps.info.max_frames) {
       if (!request.allow_adjustment) {
-        return AE_ERROR_UNSUPPORTED_CONFIGURATION;
+        return fail("buffer size request", frames, AE_ERROR_UNSUPPORTED_CONFIGURATION);
       }
       frames = caps.info.preferred_frames;
     }
@@ -1067,6 +1071,9 @@ private:
     actual.input_channels = static_cast<uint32_t>(inputs_.size());
     actual.output_channels = static_cast<uint32_t>(outputs_.size());
     prepared_.store(true);
+    if (latency_snapshot_revision_.load() != latency_revision_.load()) {
+      read_latencies();
+    }
     return AE_OK;
   }
 
@@ -1150,8 +1157,17 @@ private:
     session.clear();
     return AE_OK;
   }
+  // Publishes one snapshot at a time and repeats while a notification arrives during the read, so
+  // the snapshot that stays published was read after the last announced change.
   void read_latencies() noexcept {
-    const uint64_t revision = latency_revision_.fetch_add(1) + 1;
+    const std::lock_guard<std::mutex> lock(latency_writer_);
+    uint64_t revision = 0;
+    do {
+      revision = latency_revision_.fetch_add(1) + 1;
+      publish_latencies(revision);
+    } while (latency_revision_.load() != revision);
+  }
+  void publish_latencies(uint64_t revision) noexcept {
     const AudioObjectID device = device_.load();
     uint32_t totals[2]{};
     bool valid = true;
@@ -1203,6 +1219,7 @@ private:
   std::atomic<uint32_t> latency_valid_{0}, input_latency_{0}, output_latency_{0};
   std::atomic<uint64_t> signatures_[2]{};
   std::atomic<uint64_t> latency_revision_{0}, latency_snapshot_revision_{0};
+  std::mutex latency_writer_;
   std::atomic<uint64_t> last_callback_{0}, callback_count_{0}, max_ticks_{0}, overruns_{0},
       overloads_{0};
 };

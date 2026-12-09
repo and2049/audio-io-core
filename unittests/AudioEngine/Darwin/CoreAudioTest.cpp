@@ -9,6 +9,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "Check.h"
@@ -273,6 +274,19 @@ public:
     }
     std::memcpy(out, data.data(), data.size());
     bytes = static_cast<UInt32>(data.size());
+    if (latency_after_read != 0 && address.mSelector == kAudioDevicePropertySafetyOffset &&
+        address.mScope == kAudioObjectPropertyScopeInput) {
+      find(object)->latency[0] = std::exchange(latency_after_read, 0);
+      const auto announce = [this, object] {
+        emit(object, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput);
+      };
+      if (announce_concurrently) {
+        announcer = std::thread(announce);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      } else {
+        announce();
+      }
+    }
     return noErr;
   }
   OSStatus set(AudioObjectID object, const AudioObjectPropertyAddress &address, UInt32 bytes,
@@ -381,6 +395,7 @@ public:
     if (fail_start) {
       return kAudioHardwareIllegalOperationError;
     }
+    std::this_thread::sleep_for(start_delay);
     running = true;
     return noErr;
   }
@@ -549,6 +564,12 @@ public:
   bool wrong_channels = false, poison = false;
   Float64 rate_during_create = 0;
   UInt32 frames_during_create = 0, pin_frames = 0, short_output = 0;
+  // Input device latency that replaces the current one, and is announced, once a latency
+  // snapshot has read the previous value; announced from `announcer` when concurrent.
+  UInt32 latency_after_read = 0;
+  bool announce_concurrently = false;
+  std::thread announcer;
+  std::chrono::milliseconds start_delay{0};
   OSStatus stop_status = noErr, destroy_status = noErr;
   uint32_t creations = 0, destructions = 0, starts = 0, rate_sets = 0, frame_sets = 0;
   uint32_t aggregates_created = 0, aggregates_destroyed = 0, access_queries = 0;
@@ -779,6 +800,8 @@ void negotiation() {
   spec.sample_rate = 88200;
   AE_CHECK(ae_stream_open(ctx, &spec, &stream, &format) == AE_ERROR_UNSUPPORTED_CONFIGURATION);
   AE_CHECK(hal.listeners.empty() && hal.proc == nullptr);
+  AE_CHECK(diagnostic_of(ctx).result == AE_ERROR_UNSUPPORTED_CONFIGURATION);
+  AE_CHECK(diagnostic_of(ctx).native_code == 88200);
   spec.negotiation = AE_NEGOTIATION_ALLOW_ADJUSTMENT;
   AE_CHECK(ae_stream_open(ctx, &spec, &stream, &format) == AE_OK);
   AE_CHECK(format.sample_rate == 48000 && hal.rate_sets == 0);
@@ -803,6 +826,8 @@ void negotiation() {
   for (uint32_t frames : {8u, 2048u}) {
     spec.frames_per_block = frames;
     AE_CHECK(ae_stream_open(ctx, &spec, &stream, &format) == AE_ERROR_UNSUPPORTED_CONFIGURATION);
+    AE_CHECK(diagnostic_of(ctx).result == AE_ERROR_UNSUPPORTED_CONFIGURATION);
+    AE_CHECK(diagnostic_of(ctx).native_code == frames);
     spec.negotiation = AE_NEGOTIATION_ALLOW_ADJUSTMENT;
     AE_CHECK(ae_stream_open(ctx, &spec, &stream, &format) == AE_OK);
     AE_CHECK(format.frames_per_block == 256);
@@ -833,6 +858,19 @@ void negotiation() {
   AE_CHECK(status_of(stream).fault_flags == AE_FAULT_CALLBACK);
   AE_CHECK(status_of(stream).last_result == AE_ERROR_DRIVER_FAILURE);
   AE_CHECK(ae_stream_close(stream) == AE_OK);
+
+  // The device loses outputs after enumeration, so each request passes the enumerated counts.
+  spec = request();
+  hal.find(kDuplex)->streams[1].pop_back();
+  AE_CHECK(ae_stream_open(ctx, &spec, &stream, &format) == AE_ERROR_INVALID_ARGUMENT);
+  AE_CHECK(diagnostic_of(ctx).result == AE_ERROR_INVALID_ARGUMENT);
+  AE_CHECK(diagnostic_of(ctx).native_code == 2);
+  hal.find(kDuplex)->streams[1].clear();
+  spec.output_channels = {AE_CHANNEL_MODE_BACKEND_DEFAULT, 0, nullptr};
+  AE_CHECK(ae_stream_open(ctx, &spec, &stream, &format) == AE_ERROR_UNSUPPORTED_CONFIGURATION);
+  AE_CHECK(diagnostic_of(ctx).result == AE_ERROR_UNSUPPORTED_CONFIGURATION);
+  AE_CHECK(std::strcmp(diagnostic_of(ctx).operation, "channel selection") == 0);
+  AE_CHECK(stream == nullptr && hal.proc == nullptr && hal.listeners.empty());
   AE_CHECK(ae_context_destroy(ctx) == AE_OK);
   hal.reset();
 }
@@ -1029,6 +1067,21 @@ void notifications() {
   AE_CHECK(status_of(stream).latency_valid == 0 && status_of(stream).fault_flags == 0);
   hal.fail_latency = false;
 
+  hal.latency_after_read = 300;
+  hal.announce_concurrently = true;
+  hal.emit(kDuplex, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput);
+  hal.announcer.join();
+  hal.announce_concurrently = false;
+  status = status_of(stream);
+  AE_CHECK(status.latency_valid == 1 && status.input_latency_frames == 300 + 20 + 5 + 128);
+  AE_CHECK(ae_stream_close(stream) == AE_OK);
+  hal.reset();
+  hal.latency_after_read = 400;
+  AE_CHECK(ae_stream_open(ctx, &spec, &stream, &format) == AE_OK);
+  AE_CHECK(hal.latency_after_read == 0);
+  status = status_of(stream);
+  AE_CHECK(status.latency_valid == 1 && status.input_latency_frames == 400 + 20 + 5 + 128);
+
   hal.find(kDuplex)->rate = 0;
   hal.emit(kDuplex, kAudioDevicePropertyNominalSampleRate);
   AE_CHECK(status_of(stream).fault_flags == (AE_FAULT_SAMPLE_RATE | AE_FAULT_CLOCK_LOST));
@@ -1123,6 +1176,10 @@ void callback_validation() {
   AE_CHECK(status_of(stream).callback_count == 4);
   hal.usage[0] = {1, 1};
   hal.usage[1] = {1, 1};
+  const uint64_t overruns = status_of(stream).deadline_overruns;
+  hal.cycle(0);
+  AE_CHECK(processor.calls == 3 && status_of(stream).fault_flags == 0);
+  AE_CHECK(status_of(stream).deadline_overruns == overruns);
   hal.short_output = 64;
   hal.cycle(128);
   AE_CHECK(processor.calls == 3 && hal.silent());
@@ -1214,7 +1271,10 @@ void stall() {
   std::this_thread::sleep_for(std::chrono::milliseconds(2100));
   AE_CHECK(status_of(stream).fault_flags == 0);
   Processor processor;
+  hal.start_delay = std::chrono::milliseconds(2100);
   AE_CHECK(ae_stream_start(stream, process, &processor) == AE_OK);
+  hal.start_delay = {};
+  AE_CHECK(status_of(stream).fault_flags == 0);
   hal.cycle(128);
   AE_CHECK(status_of(stream).fault_flags == 0);
   std::this_thread::sleep_for(std::chrono::milliseconds(2100));
