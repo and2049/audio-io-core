@@ -1367,6 +1367,11 @@ void split_devices() {
   AE_CHECK(format.input_channels == 1 && format.output_channels == 2);
   AE_CHECK(hal.listeners.size() == 5 && hal.find(kAggregate)->frames == 128);
   AE_CHECK(hal.listeners.count(11) == 1 && hal.listeners.count(32) == 1);
+  // A subdevice announces its deprecated device-level stream format under the selector streams
+  // use for their virtual format.
+  hal.emit(kDuplex, kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeInput);
+  hal.emit(kMixed, kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeOutput);
+  AE_CHECK(status_of(stream).fault_flags == 0);
   AE_CHECK(hal.usage[0] == std::vector<UInt32>({1, 0, 0}));
   AE_CHECK(hal.usage[1] == std::vector<UInt32>({0, 0, 1}));
   uint32_t physical = 9;

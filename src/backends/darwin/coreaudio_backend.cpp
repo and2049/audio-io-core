@@ -459,9 +459,12 @@ public:
         }
         if (object != device) {
           // Streams share the device latency selector, and a subdevice announces its own.
+          // A subdevice also announces its deprecated device-level stream format under the
+          // virtual format selector, which is not a property of a device to read back.
           if (changed.mSelector == kAudioStreamPropertyLatency) {
             latency_changed();
-          } else if (changed.mSelector == kAudioStreamPropertyVirtualFormat) {
+          } else if (changed.mSelector == kAudioStreamPropertyVirtualFormat &&
+                     object != subdevices_[0].load() && object != subdevices_[1].load()) {
             AudioStreamBasicDescription format{};
             if (read(object, property(kAudioStreamPropertyVirtualFormat), format) != noErr ||
                 !float_format(format)) {
@@ -886,6 +889,8 @@ private:
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    subdevices_[0].store(parts[0]);
+    subdevices_[1].store(parts[1]);
     for (AudioObjectID part : parts) {
       const OSStatus listening = hal_->listen(part, kAnyProperty, &notify, nullptr);
       if (listening != noErr) {
@@ -1190,6 +1195,8 @@ private:
     input_storage_.clear();
     output_storage_.clear();
     device_.store(0);
+    subdevices_[0].store(0);
+    subdevices_[1].store(0);
     rate_.store(0);
     frames_.store(0);
     signatures_[0].store(0);
@@ -1254,7 +1261,7 @@ private:
   std::vector<float *> outputs_;
   BackendProcessFn process_ = nullptr;
   void *state_ = nullptr;
-  std::atomic<AudioObjectID> device_{0}, latency_streams_[2]{};
+  std::atomic<AudioObjectID> device_{0}, subdevices_[2]{}, latency_streams_[2]{};
   std::atomic<bool> gate_{false}, prepared_{false}, started_{false}, used_[2]{};
   std::atomic_flag processing_ = ATOMIC_FLAG_INIT;
   mutable std::atomic<uint32_t> faults_{0};
