@@ -458,6 +458,17 @@ public:
           continue;
         }
         if (object != device) {
+          // Streams share the device latency selector, and a subdevice announces its own.
+          if (changed.mSelector == kAudioStreamPropertyLatency) {
+            latency_changed();
+          } else if (changed.mSelector == kAudioStreamPropertyVirtualFormat) {
+            AudioStreamBasicDescription format{};
+            if (read(object, property(kAudioStreamPropertyVirtualFormat), format) != noErr ||
+                !float_format(format)) {
+              faults_.fetch_or(AE_FAULT_RESET);
+            }
+            layout_changed(device);
+          }
           continue;
         }
         switch (changed.mSelector) {
@@ -488,14 +499,7 @@ public:
         }
         case kAudioDevicePropertyStreamConfiguration:
         case kAudioDevicePropertyStreams:
-          for (int direction = 0; direction < 2; ++direction) {
-            const uint64_t expected = signatures_[direction].load();
-            std::vector<uint32_t> channels;
-            if (expected != 0 && (layout(device, direction == 0, channels) != noErr ||
-                                  signature(channels) != expected)) {
-              faults_.fetch_or(AE_FAULT_RESET);
-            }
-          }
+          layout_changed(device);
           break;
         case kAudioDeviceProcessorOverload:
           if (started_.load()) {
@@ -504,10 +508,7 @@ public:
           break;
         case kAudioDevicePropertyLatency:
         case kAudioDevicePropertySafetyOffset:
-          latency_revision_.fetch_add(1);
-          if (prepared_.load()) {
-            read_latencies();
-          }
+          latency_changed();
           break;
         default:
           break;
@@ -519,6 +520,22 @@ public:
   }
 
 private:
+  void latency_changed() noexcept {
+    latency_revision_.fetch_add(1);
+    if (prepared_.load()) {
+      read_latencies();
+    }
+  }
+  void layout_changed(AudioObjectID device) {
+    for (int direction = 0; direction < 2; ++direction) {
+      const uint64_t expected = signatures_[direction].load();
+      std::vector<uint32_t> channels;
+      if (expected != 0 &&
+          (layout(device, direction == 0, channels) != noErr || signature(channels) != expected)) {
+        faults_.fetch_or(AE_FAULT_RESET);
+      }
+    }
+  }
   ae_result fail(const char *operation, int64_t native,
                  ae_result result = AE_ERROR_DRIVER_FAILURE) {
     diagnostic_ = {};
@@ -998,6 +1015,19 @@ private:
     if (result != AE_OK) {
       return result;
     }
+    for (int direction = 0; direction < 2; ++direction) {
+      for (size_t i = 0; i < usage[direction].size(); ++i) {
+        if (usage[direction][i] == 0) {
+          continue;
+        }
+        const AudioObjectID used = shape.sides[direction].streams[i].id;
+        status = hal_->listen(used, kAnyProperty, &notify, nullptr);
+        if (status != noErr) {
+          return fail("listener", status);
+        }
+        listened_.push_back(used);
+      }
+    }
     maximum_ = maximum;
     inputs_.resize(input_routes_.size());
     outputs_.resize(output_routes_.size());
@@ -1059,6 +1089,19 @@ private:
       if (status != noErr || signature(channels) != signatures_[direction].load()) {
         return fail("stream layout changed during preparation", status,
                     AE_ERROR_CONFIGURATION_CHANGED);
+      }
+    }
+    for (int direction = 0; direction < 2; ++direction) {
+      for (size_t i = 0; i < usage[direction].size(); ++i) {
+        const Stream &used = shape.sides[direction].streams[i];
+        AudioStreamBasicDescription format{};
+        if (usage[direction][i] != 0 &&
+            ((status = read(used.id, property(kAudioStreamPropertyVirtualFormat), format)) !=
+                 noErr ||
+             !float_format(format) || format.mChannelsPerFrame != used.channels)) {
+          return fail("stream format changed during preparation", status,
+                      AE_ERROR_CONFIGURATION_CHANGED);
+        }
       }
     }
     read_latencies();

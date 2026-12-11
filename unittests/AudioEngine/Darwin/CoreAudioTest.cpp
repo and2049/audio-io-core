@@ -125,7 +125,7 @@ public:
     }
     return nullptr;
   }
-  const Stream *stream(AudioObjectID id) {
+  Stream *stream(AudioObjectID id) {
     for (Device &device : devices) {
       for (auto &side : device.streams) {
         for (Stream &entry : side) {
@@ -372,6 +372,12 @@ public:
     if (frames_during_create != 0) {
       find(device)->frames = frames_during_create;
     }
+    if (integer_during_create) {
+      stream(11)->floating = false;
+      if (notify_during_create) {
+        emit(11, kAudioStreamPropertyVirtualFormat);
+      }
+    }
     if (layout_during_create) {
       find(device)->streams[1].push_back({99, 1, 0});
     }
@@ -561,7 +567,7 @@ public:
   bool fail_listen = false, fail_create = false, fail_start = false, fail_latency = false;
   bool fail_aggregate = false, fail_destroy_aggregate = false, truncate_aggregate = false;
   bool drop_stream = false, notify_during_create = false, layout_during_create = false;
-  bool wrong_channels = false, poison = false;
+  bool wrong_channels = false, poison = false, integer_during_create = false;
   Float64 rate_during_create = 0;
   UInt32 frames_during_create = 0, pin_frames = 0, short_output = 0;
   // Input device latency that replaces the current one, and is announced, once a latency
@@ -739,6 +745,10 @@ void lifecycle() {
   AE_CHECK(format.max_frames_per_block == 128);
   AE_CHECK(hal.find(kDuplex)->frames == 128 && hal.rate_sets == 0 && hal.frame_sets == 1);
   AE_CHECK(hal.creations == 1 && hal.listeners.count(kDuplex) == 1 && hal.access_queries == 1);
+  AE_CHECK(hal.listeners.size() == 5);
+  for (AudioObjectID used : {11u, 12u, 13u, 14u}) {
+    AE_CHECK(hal.listeners.count(used) == 1);
+  }
   AE_CHECK(hal.usage[0] == std::vector<UInt32>({1, 1}) &&
            hal.usage[1] == std::vector<UInt32>({1, 1}));
   uint32_t physical = 0;
@@ -1014,6 +1024,14 @@ void preparation_changes() {
   AE_CHECK(diagnostic_of(ctx).result == AE_ERROR_CONFIGURATION_CHANGED);
   hal.layout_during_create = false;
   hal.reset();
+  for (bool notified : {false, true}) {
+    hal.integer_during_create = true;
+    hal.notify_during_create = notified;
+    AE_CHECK(ae_stream_open(ctx, &spec, &stream, &format) == AE_ERROR_CONFIGURATION_CHANGED);
+    AE_CHECK(stream == nullptr && hal.proc == nullptr && hal.listeners.empty());
+    hal.reset();
+  }
+  hal.integer_during_create = hal.notify_during_create = false;
   AE_CHECK(ae_stream_open(ctx, &spec, &stream, &format) == AE_OK);
   hal.find(kDuplex)->frames = 64;
   hal.emit(kDuplex, kAudioDevicePropertyBufferFrameSize);
@@ -1097,6 +1115,22 @@ void notifications() {
   reopen();
   hal.find(kDuplex)->streams[1][0].channels = 2;
   hal.emit(kDuplex, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput);
+  AE_CHECK(status_of(stream).fault_flags == AE_FAULT_RESET);
+  reopen();
+  hal.emit(14, kAudioStreamPropertyVirtualFormat);
+  hal.emit(11, kAudioStreamPropertyPhysicalFormat);
+  AE_CHECK(status_of(stream).fault_flags == 0);
+  hal.stream(11)->latency = 50;
+  hal.emit(11, kAudioStreamPropertyLatency);
+  AE_CHECK(status_of(stream).latency_valid == 1 && status_of(stream).fault_flags == 0);
+  AE_CHECK(status_of(stream).input_latency_frames == 10 + 20 + 50 + 128);
+  hal.stream(14)->floating = false;
+  hal.emit(14, kAudioStreamPropertyVirtualFormat);
+  AE_CHECK(status_of(stream).fault_flags == AE_FAULT_RESET);
+  AE_CHECK(status_of(stream).last_result == AE_ERROR_CONFIGURATION_CHANGED);
+  reopen();
+  hal.stream(12)->channels = 2;
+  hal.emit(12, kAudioStreamPropertyVirtualFormat);
   AE_CHECK(status_of(stream).fault_flags == AE_FAULT_RESET);
   reopen();
   hal.find(kDuplex)->alive = 0;
@@ -1331,7 +1365,8 @@ void split_devices() {
   AE_CHECK(hal.aggregate_members == std::vector<std::string>({duplex, mixed}));
   AE_CHECK(hal.aggregate_drift == std::vector<int>({1, 0}) && hal.aggregate_clock == mixed);
   AE_CHECK(format.input_channels == 1 && format.output_channels == 2);
-  AE_CHECK(hal.listeners.size() == 3 && hal.find(kAggregate)->frames == 128);
+  AE_CHECK(hal.listeners.size() == 5 && hal.find(kAggregate)->frames == 128);
+  AE_CHECK(hal.listeners.count(11) == 1 && hal.listeners.count(32) == 1);
   AE_CHECK(hal.usage[0] == std::vector<UInt32>({1, 0, 0}));
   AE_CHECK(hal.usage[1] == std::vector<UInt32>({0, 0, 1}));
   uint32_t physical = 9;
