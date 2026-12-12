@@ -359,8 +359,9 @@ public:
       return AE_ERROR_DRIVER_FAILURE;
     }
     // Starting a device can take longer than the stall timeout, so the wait for the first
-    // callback is measured from here.
+    // callback is measured from here and nothing is judged a stall before then.
     last_callback_.store(now());
+    stall_watch_.store(true);
     return AE_OK;
   }
   ae_result stop() override { return stop_owned(); }
@@ -381,7 +382,7 @@ public:
     status.driver_overloads = overloads_.load();
     const uint32_t frames = frames_.load();
     const uint32_t rate = rate_.load();
-    if (started_.load() && gate_.load() && rate != 0 &&
+    if (stall_watch_.load() && rate != 0 &&
         detail::callback_stalled(last_callback_, detail::stall_timeout(kFrequency, frames, rate),
                                  [] { return now(); })) {
       faults_.fetch_or(AE_FAULT_DEVICE);
@@ -1136,6 +1137,7 @@ private:
     return AE_OK;
   }
   ae_result stop_owned() {
+    stall_watch_.store(false);
     gate_.store(false);
     if (started_.load()) {
       const OSStatus status = hal_->stop(device_.load(), proc_);
@@ -1263,6 +1265,7 @@ private:
   void *state_ = nullptr;
   std::atomic<AudioObjectID> device_{0}, subdevices_[2]{}, latency_streams_[2]{};
   std::atomic<bool> gate_{false}, prepared_{false}, started_{false}, used_[2]{};
+  std::atomic<bool> stall_watch_{false};
   std::atomic_flag processing_ = ATOMIC_FLAG_INIT;
   mutable std::atomic<uint32_t> faults_{0};
   std::atomic<uint32_t> rate_{0}, frames_{0};

@@ -402,6 +402,13 @@ public:
       return kAudioHardwareIllegalOperationError;
     }
     std::this_thread::sleep_for(start_delay);
+    if (polled_during_start != nullptr) {
+      std::thread([this] {
+        ae_stream_status status{};
+        status.struct_size = sizeof(status);
+        AE_CHECK(ae_stream_get_status(polled_during_start, &status) == AE_OK);
+      }).join();
+    }
     running = true;
     return noErr;
   }
@@ -576,6 +583,7 @@ public:
   bool announce_concurrently = false;
   std::thread announcer;
   std::chrono::milliseconds start_delay{0};
+  ae_stream *polled_during_start = nullptr;
   OSStatus stop_status = noErr, destroy_status = noErr;
   uint32_t creations = 0, destructions = 0, starts = 0, rate_sets = 0, frame_sets = 0;
   uint32_t aggregates_created = 0, aggregates_destroyed = 0, access_queries = 0;
@@ -1306,8 +1314,10 @@ void stall() {
   AE_CHECK(status_of(stream).fault_flags == 0);
   Processor processor;
   hal.start_delay = std::chrono::milliseconds(2100);
+  hal.polled_during_start = stream;
   AE_CHECK(ae_stream_start(stream, process, &processor) == AE_OK);
   hal.start_delay = {};
+  hal.polled_during_start = nullptr;
   AE_CHECK(status_of(stream).fault_flags == 0);
   hal.cycle(128);
   AE_CHECK(status_of(stream).fault_flags == 0);
