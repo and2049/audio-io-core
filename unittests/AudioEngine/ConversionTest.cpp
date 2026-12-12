@@ -1,6 +1,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 #include "Check.h"
@@ -50,10 +51,33 @@ void float64_boundaries() {
     }
   }
 }
+void unsupported_formats() {
+  const ae::SampleFormat formats[] = {{12, false, false}, {16, false, true},
+                                      {0, false, false},  {1, false, false},
+                                      {5, false, true},   {8, false, false},
+                                      {2, true, false},   {3, true, true},
+                                      {12, true, false},  {UINT32_MAX - 5, true, false}};
+  const float input[] = {0.5f, -0.5f, 1.0f, -1.0f};
+  for (const ae::SampleFormat format : formats) {
+    AE_CHECK(!ae::valid_format(format));
+    std::array<uint8_t, 64> bytes;
+    bytes.fill(0xcd);
+    ae::encode_samples(format, input, bytes.data(), 4);
+    for (uint8_t byte : bytes) {
+      AE_CHECK(byte == 0xcd);
+    }
+    std::array<float, 4> decoded{42.0f, 42.0f, 42.0f, 42.0f};
+    ae::decode_samples(format, bytes.data(), decoded.data(), 4);
+    for (float value : decoded) {
+      AE_CHECK(value == 42.0f);
+    }
+  }
+}
 }
 
 int main() {
   float64_boundaries();
+  unsupported_formats();
   AE_CHECK(!ae::valid_format({1, false, false}));
   AE_CHECK(!ae::valid_format({3, true, false}));
   const float input[] = {-2.0f,
