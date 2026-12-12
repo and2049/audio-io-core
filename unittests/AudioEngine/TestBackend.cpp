@@ -44,7 +44,9 @@ ae_result consumeFailure(TestBackend::Failure &failure) {
 
 }
 
-TestBackend::TestBackend() : devices_{{"test", "test-duplex", "Test Duplex", 2, 2}} {}
+TestBackend::TestBackend()
+    : devices_{{"test", "test-duplex", "Test Duplex", 2, 2},
+               {"test", "test-other", "Test Other", 2, 2}} {}
 
 TestBackend::~TestBackend() {
   stop();

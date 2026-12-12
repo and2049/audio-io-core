@@ -258,12 +258,11 @@ ae_result open_stream(ae_context *context, const ae_stream_request *request, ae_
   const ae::Device *device = find_device(context, request->backend_id, request->input_device_id);
   const ae::Device *output_device =
       find_device(context, request->backend_id, request->output_device_id);
-  if (device != output_device && (device == nullptr || output_device == nullptr ||
-                                  !device->pairable || !output_device->pairable)) {
-    return AE_ERROR_UNSUPPORTED_CONFIGURATION;
-  }
-  if (device == nullptr) {
+  if (device == nullptr || output_device == nullptr) {
     return AE_ERROR_NOT_FOUND;
+  }
+  if (device != output_device && (!device->pairable || !output_device->pairable)) {
+    return AE_ERROR_UNSUPPORTED_CONFIGURATION;
   }
   const uint32_t available_inputs =
       device->channel_counts_known ? device->input_channels : AE_MAX_CHANNELS;

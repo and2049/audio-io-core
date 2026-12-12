@@ -140,8 +140,16 @@ void testRequestValidation() {
   expectOpenFailure(test.context, request, AE_ERROR_INVALID_ARGUMENT);
 
   request = duplexRequest();
-  request.output_device_id = "other-device";
+  request.output_device_id = "test-other";
   expectOpenFailure(test.context, request, AE_ERROR_UNSUPPORTED_CONFIGURATION);
+
+  request = duplexRequest();
+  request.output_device_id = "missing";
+  expectOpenFailure(test.context, request, AE_ERROR_NOT_FOUND);
+
+  request = duplexRequest();
+  request.input_device_id = "missing";
+  expectOpenFailure(test.context, request, AE_ERROR_NOT_FOUND);
 
   request = duplexRequest();
   request.input_device_id = "missing";
@@ -284,7 +292,7 @@ void testCatalogSnapshotAndStreamOccupancy() {
   TestContext test = makeTestContext();
   ae_device_snapshot *first = nullptr;
   AE_CHECK(ae_context_enumerate_devices(test.context, &first) == AE_OK);
-  AE_CHECK(ae_device_snapshot_count(first) == 1);
+  AE_CHECK(ae_device_snapshot_count(first) == 2);
 
   ae_device_info info{};
   info.struct_size = static_cast<uint32_t>(sizeof(ae_device_info));
@@ -298,11 +306,11 @@ void testCatalogSnapshotAndStreamOccupancy() {
   ae_device_info small{};
   small.struct_size = static_cast<uint32_t>(sizeof(uint32_t));
   AE_CHECK(ae_device_snapshot_get(first, 0, &small) == AE_ERROR_INCOMPATIBLE_ABI);
-  AE_CHECK(ae_device_snapshot_get(first, 1, &info) == AE_ERROR_INVALID_ARGUMENT);
+  AE_CHECK(ae_device_snapshot_get(first, 2, &info) == AE_ERROR_INVALID_ARGUMENT);
 
   ae_device_snapshot *second = nullptr;
   AE_CHECK(ae_context_enumerate_devices(test.context, &second) == AE_OK);
-  AE_CHECK(ae_device_snapshot_count(second) == 1);
+  AE_CHECK(ae_device_snapshot_count(second) == 2);
   info.struct_size = static_cast<uint32_t>(sizeof(ae_device_info));
   AE_CHECK(ae_device_snapshot_get(first, 0, &info) == AE_OK);
   AE_CHECK(std::strcmp(info.device_id, "test-duplex") == 0);
