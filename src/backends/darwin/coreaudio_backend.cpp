@@ -419,10 +419,11 @@ public:
         }
         detail::sanitize_gather(samples + source.offset, source.stride, destination, frames);
       }
-      process_(state_, inputs_.data(), static_cast<uint32_t>(inputs_.size()), outputs_.data(),
-               static_cast<uint32_t>(outputs_.size()), frames, frame_position_);
+      const ae_process_result produced =
+          process_(state_, inputs_.data(), static_cast<uint32_t>(inputs_.size()), outputs_.data(),
+                   static_cast<uint32_t>(outputs_.size()), frames, frame_position_);
       frame_position_ += frames;
-      if (gate_.load() && faults() == 0) {
+      if (produced == AE_PROCESS_OK && gate_.load() && faults() == 0) {
         for (size_t i = 0; i < output_routes_.size(); ++i) {
           const Route &target = output_routes_[i];
           auto *samples = static_cast<float *>(output->mBuffers[target.buffer].mData);
