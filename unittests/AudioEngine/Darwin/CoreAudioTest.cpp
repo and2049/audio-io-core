@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -1255,6 +1256,134 @@ void callback_validation() {
   hal.reset();
 }
 
+struct GroupProcessor {
+  std::vector<uint32_t> inputs;
+  ae_process_result result = AE_PROCESS_OK;
+  std::chrono::milliseconds delay{0};
+};
+
+float produced(size_t channel, uint32_t frame) {
+  return -static_cast<float>(channel + 1) - static_cast<float>(frame) / 4096.0f;
+}
+
+ae_process_result group_process(void *user, const ae_audio_block *block) {
+  const auto &processor = *static_cast<GroupProcessor *>(user);
+  AE_CHECK(block->input_channels == processor.inputs.size());
+  for (uint32_t frame = 0; frame < block->frames; ++frame) {
+    for (uint32_t channel = 0; channel < block->input_channels; ++channel) {
+      AE_CHECK(block->inputs[channel][frame] == sample(processor.inputs[channel], frame));
+    }
+    for (uint32_t channel = 0; channel < block->output_channels; ++channel) {
+      AE_CHECK(block->outputs[channel][frame] == 0.0f);
+      block->outputs[channel][frame] = produced(channel, frame);
+    }
+  }
+  std::this_thread::sleep_for(processor.delay);
+  return processor.result;
+}
+
+void check_grouped(const std::vector<uint32_t> &map, uint32_t frames) {
+  const auto &streams = hal.find(kDuplex)->streams[1];
+  uint32_t first = 0;
+  for (size_t stream = 0; stream < streams.size(); ++stream) {
+    for (uint32_t channel = 0; channel < streams[stream].channels; ++channel) {
+      const auto routed = std::find(map.begin(), map.end(), first + channel);
+      for (uint32_t frame = 0; frame < frames; ++frame) {
+        AE_CHECK(hal.out(stream, channel, frame) ==
+                 (routed == map.end()
+                      ? 0.0f
+                      : produced(static_cast<size_t>(routed - map.begin()), frame)));
+      }
+    }
+    first += streams[stream].channels;
+  }
+}
+
+void grouped_channels() {
+  hal.find(kDuplex)->streams[0] = {{11, 2, 5}, {12, 7, 6}};
+  hal.find(kDuplex)->streams[1] = {{13, 2, 7}, {14, 9, 8}};
+  auto *ctx = context();
+  const std::vector<uint32_t> inputs[] = {
+      {0, 1, 2, 3, 4, 5, 6, 7, 8}, {8, 7, 6, 5, 4, 3, 2, 1, 0}, {1, 3, 4, 5, 6, 8}, {5, 2, 7}, {1}};
+  const std::vector<uint32_t> outputs[] = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+                                           {10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0},
+                                           {1, 0},
+                                           {3, 9, 5, 4, 6, 0},
+                                           {2, 3, 4, 5, 6, 7, 8, 9, 10}};
+  for (size_t i = 0; i < 5; ++i) {
+    auto spec = request();
+    spec.input_channels = {AE_CHANNEL_MODE_EXPLICIT, static_cast<uint32_t>(inputs[i].size()),
+                           inputs[i].data()};
+    spec.output_channels = {AE_CHANNEL_MODE_EXPLICIT, static_cast<uint32_t>(outputs[i].size()),
+                            outputs[i].data()};
+    ae_stream_format format{};
+    format.struct_size = sizeof(format);
+    ae_stream *stream = nullptr;
+    GroupProcessor processor;
+    processor.inputs = inputs[i];
+    AE_CHECK(ae_stream_open(ctx, &spec, &stream, &format) == AE_OK);
+    AE_CHECK(ae_stream_start(stream, group_process, &processor) == AE_OK);
+    // Leaves unrouted buffers accessible, as a device that ignores the stream usage does.
+    hal.usage[0].clear();
+    hal.usage[1].clear();
+    for (uint32_t frames : {128u, 61u, 1u}) {
+      hal.cycle(frames);
+      check_grouped(outputs[i], frames);
+    }
+    processor.result = AE_PROCESS_SILENCE;
+    hal.cycle(128);
+    AE_CHECK(hal.silent());
+    processor.result = AE_PROCESS_OK;
+
+    Buffers input = hal.buffers(0, 128), output = hal.buffers(1, 64);
+    for (UInt32 buffer = 0; buffer < input.list()->mNumberBuffers; ++buffer) {
+      AudioBuffer &entry = input.list()->mBuffers[buffer];
+      entry.mDataByteSize = 63 * entry.mNumberChannels * static_cast<UInt32>(sizeof(float));
+    }
+    for (UInt32 buffer = 0; buffer < output.list()->mNumberBuffers; ++buffer) {
+      output.list()->mBuffers[buffer].mDataByteSize -= sizeof(float);
+    }
+    AE_CHECK(hal.proc(kDuplex, &hal.time, input.list(), &hal.time, output.list(), &hal.time,
+                      nullptr) == noErr);
+    for (UInt32 buffer = 0; buffer < output.list()->mNumberBuffers; ++buffer) {
+      const uint32_t channels = output.list()->mBuffers[buffer].mNumberChannels;
+      for (uint32_t channel = 0; channel + 1 < channels; ++channel) {
+        AE_CHECK(output.data[buffer][1 + 63 * channels + channel] == 0.0f);
+      }
+      AE_CHECK(output.data[buffer][64 * channels] == kGarbage);
+    }
+
+    AE_CHECK(status_of(stream).fault_flags == 0);
+    AE_CHECK(ae_stream_close(stream) == AE_OK);
+  }
+  AE_CHECK(ae_context_destroy(ctx) == AE_OK);
+  hal.reset();
+}
+
+void callback_duration() {
+  auto *ctx = context();
+  auto spec = request();
+  ae_stream_format format{};
+  format.struct_size = sizeof(format);
+  ae_stream *stream = nullptr;
+  AE_CHECK(ae_stream_open(ctx, &spec, &stream, &format) == AE_OK);
+  GroupProcessor processor;
+  processor.inputs = {2, 0};
+  processor.delay = std::chrono::milliseconds(5);
+  AE_CHECK(ae_stream_start(stream, group_process, &processor) == AE_OK);
+  const auto begin = std::chrono::steady_clock::now();
+  hal.cycle(128);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - begin);
+  const auto status = status_of(stream);
+  AE_CHECK(status.callback_count == 1 && status.deadline_overruns == 1);
+  AE_CHECK(status.max_callback_nanoseconds >= 4900000);
+  AE_CHECK(status.max_callback_nanoseconds <= static_cast<uint64_t>(elapsed.count()));
+  AE_CHECK(ae_stream_close(stream) == AE_OK);
+  AE_CHECK(ae_context_destroy(ctx) == AE_OK);
+  hal.reset();
+}
+
 void in_flight_stop() {
   auto *ctx = context();
   auto spec = request();
@@ -1451,6 +1580,8 @@ int main() {
   notifications();
   removal();
   callback_validation();
+  grouped_channels();
+  callback_duration();
   in_flight_stop();
   stall();
   split_devices();

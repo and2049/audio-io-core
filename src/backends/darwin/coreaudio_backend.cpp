@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <mach/mach_time.h>
 #include <mutex>
 #include <new>
 #include <objc/message.h>
@@ -24,6 +25,7 @@ namespace {
 
 constexpr uint64_t kFrequency = 1000000000;
 constexpr uint32_t kUnmeasured = UINT32_MAX;
+constexpr uint32_t kUnrouted = UINT32_MAX;
 constexpr const char *kAggregatePrefix = "audio-io-core.aggregate.";
 constexpr AudioObjectPropertyAddress kAnyProperty{kAudioObjectPropertySelectorWildcard,
                                                   kAudioObjectPropertyScopeWildcard,
@@ -178,13 +180,18 @@ uint64_t signature(const std::vector<uint32_t> &channels) {
   return result;
 }
 
-void silence(AudioBufferList *list) noexcept {
+// Clears every buffer except the leading frames of the first covered buffers.
+[[gnu::noinline]] void silence(AudioBufferList *list, uint32_t covered = 0,
+                               uint32_t frames = 0) noexcept {
   if (list == nullptr) {
     return;
   }
   for (UInt32 i = 0; i < list->mNumberBuffers; ++i) {
-    if (list->mBuffers[i].mData != nullptr) {
-      std::memset(list->mBuffers[i].mData, 0, list->mBuffers[i].mDataByteSize);
+    const AudioBuffer &buffer = list->mBuffers[i];
+    const size_t kept =
+        i < covered ? size_t{frames} * buffer.mNumberChannels * sizeof(float) : size_t{0};
+    if (buffer.mData != nullptr && kept < buffer.mDataByteSize) {
+      std::memset(static_cast<char *>(buffer.mData) + kept, 0, buffer.mDataByteSize - kept);
     }
   }
 }
@@ -214,10 +221,13 @@ struct Shape {
   std::vector<AudioValueRange> ranges;
 };
 
+// Connects one, two or four adjacent channels of a device buffer to stream channels.
 struct Route {
   uint32_t buffer = 0;
   uint32_t offset = 0;
   uint32_t stride = 0;
+  uint32_t width = 0;
+  uint32_t channels[4]{};
 };
 
 bool measure(const AudioBufferList *list, const std::vector<Route> &routes,
@@ -259,11 +269,14 @@ OSStatus io(AudioObjectID, const AudioTimeStamp *, const AudioBufferList *input,
 
 class CoreAudioBackend final : public Backend {
 public:
-  explicit CoreAudioBackend(CoreAudioHal *hal) : hal_(hal == nullptr ? &system_hal : hal) {}
+  explicit CoreAudioBackend(CoreAudioHal *hal) : hal_(hal == nullptr ? &system_hal : hal) {
+    mach_timebase_info(&timebase_);
+    tick_frequency_ = kFrequency * timebase_.denom / timebase_.numer;
+  }
   ~CoreAudioBackend() override { close(); }
 
   const std::vector<Device> &devices() const override { return devices_; }
-  ae_result refresh() override {
+  [[gnu::cold]] ae_result refresh() override {
     std::vector<AudioObjectID> objects;
     const OSStatus status =
         list(kAudioObjectSystemObject, property(kAudioHardwarePropertyDevices), objects);
@@ -347,7 +360,7 @@ public:
     max_ticks_.store(0);
     overruns_.store(0);
     overloads_.store(0);
-    last_callback_.store(now());
+    last_callback_.store(mach_absolute_time());
     started_.store(true);
     gate_.store(true);
     const OSStatus status = hal_->start(device_.load(), proc_);
@@ -360,7 +373,7 @@ public:
     }
     // Starting a device can take longer than the stall timeout, so the wait for the first
     // callback is measured from here and nothing is judged a stall before then.
-    last_callback_.store(now());
+    last_callback_.store(mach_absolute_time());
     stall_watch_.store(true);
     return AE_OK;
   }
@@ -377,14 +390,15 @@ public:
       status.latency_valid = 0;
     }
     status.callback_count = callback_count_.load();
-    status.max_callback_nanoseconds = max_ticks_.load();
+    status.max_callback_nanoseconds = max_ticks_.load() * timebase_.numer / timebase_.denom;
     status.deadline_overruns = overruns_.load();
     status.driver_overloads = overloads_.load();
     const uint32_t frames = frames_.load();
     const uint32_t rate = rate_.load();
     if (stall_watch_.load() && rate != 0 &&
-        detail::callback_stalled(last_callback_, detail::stall_timeout(kFrequency, frames, rate),
-                                 [] { return now(); })) {
+        detail::callback_stalled(last_callback_,
+                                 detail::stall_timeout(tick_frequency_, frames, rate),
+                                 [] { return mach_absolute_time(); })) {
       faults_.fetch_or(AE_FAULT_DEVICE);
     }
   }
@@ -399,9 +413,9 @@ public:
       silence(output);
       return;
     }
-    const uint64_t begin = now();
+    const uint64_t begin = mach_absolute_time();
     last_callback_.store(begin);
-    silence(output);
+    bool delivered = false;
     uint32_t frames = kUnmeasured;
     if (!measure(input, input_routes_, frames) || !measure(output, output_routes_, frames) ||
         (frames != kUnmeasured && frames > maximum_)) {
@@ -409,37 +423,26 @@ public:
       frames = kUnmeasured;
     }
     if (frames != kUnmeasured && frames != 0 && gate_.load() && faults() == 0) {
-      for (size_t i = 0; i < input_routes_.size(); ++i) {
-        const Route &source = input_routes_[i];
-        const auto *samples = static_cast<const float *>(input->mBuffers[source.buffer].mData);
-        float *destination = input_storage_.data() + i * maximum_;
-        if (samples == nullptr) {
-          std::fill_n(destination, frames, 0.0f);
-          continue;
-        }
-        detail::sanitize_gather(samples + source.offset, source.stride, destination, frames);
-      }
+      gather(input, frames);
       const ae_process_result produced =
           process_(state_, inputs_.data(), static_cast<uint32_t>(inputs_.size()), outputs_.data(),
                    static_cast<uint32_t>(outputs_.size()), frames, frame_position_);
       frame_position_ += frames;
       if (produced == AE_PROCESS_OK && gate_.load() && faults() == 0) {
-        for (size_t i = 0; i < output_routes_.size(); ++i) {
-          const Route &target = output_routes_[i];
-          auto *samples = static_cast<float *>(output->mBuffers[target.buffer].mData);
-          if (samples == nullptr) {
-            continue;
-          }
-          detail::sanitize_scatter(outputs_[i], samples + target.offset, target.stride, frames);
-        }
+        silence(output, covered_, frames);
+        scatter(output, frames);
+        delivered = true;
       }
     }
-    const uint64_t elapsed = now() - begin;
-    callback_count_.fetch_add(1);
+    if (!delivered) {
+      silence(output);
+    }
+    const uint64_t elapsed = mach_absolute_time() - begin;
+    callback_count_.store(callback_count_.load() + 1);
     if (elapsed > max_ticks_.load()) {
       max_ticks_.store(elapsed);
     }
-    if (frames != kUnmeasured && frames != 0 && elapsed > kFrequency * frames / rate_.load()) {
+    if (frames != kUnmeasured && frames != 0 && elapsed > tick_frequency_ * frames / rate_.load()) {
       overruns_.fetch_add(1);
     }
     processing_.clear(std::memory_order_release);
@@ -525,6 +528,52 @@ public:
   }
 
 private:
+  float *input_plane(uint32_t channel) noexcept {
+    return input_storage_.data() + size_t{channel} * maximum_;
+  }
+  void gather(const AudioBufferList *input, uint32_t frames) noexcept {
+    for (const Route &source : input_routes_) {
+      const auto *samples = static_cast<const float *>(input->mBuffers[source.buffer].mData);
+      const uint32_t *channels = source.channels;
+      if (samples == nullptr) {
+        for (uint32_t i = 0; i < source.width; ++i) {
+          std::fill_n(input_plane(channels[i]), frames, 0.0f);
+        }
+        continue;
+      }
+      samples += source.offset;
+      if (source.width == 4) {
+        float *const planes[4] = {input_plane(channels[0]), input_plane(channels[1]),
+                                  input_plane(channels[2]), input_plane(channels[3])};
+        detail::sanitize_gather_quad(samples, source.stride, planes, frames);
+      } else if (source.width == 2) {
+        float *const planes[2] = {input_plane(channels[0]), input_plane(channels[1])};
+        detail::sanitize_gather_pair(samples, planes, frames);
+      } else {
+        detail::sanitize_gather(samples, source.stride, input_plane(channels[0]), frames);
+      }
+    }
+  }
+  void scatter(AudioBufferList *output, uint32_t frames) noexcept {
+    for (const Route &target : output_routes_) {
+      auto *samples = static_cast<float *>(output->mBuffers[target.buffer].mData);
+      if (samples == nullptr) {
+        continue;
+      }
+      const uint32_t *channels = target.channels;
+      samples += target.offset;
+      if (target.width == 4) {
+        const float *const planes[4] = {outputs_[channels[0]], outputs_[channels[1]],
+                                        outputs_[channels[2]], outputs_[channels[3]]};
+        detail::sanitize_scatter_quad(planes, samples, target.stride, frames);
+      } else if (target.width == 2) {
+        const float *const planes[2] = {outputs_[channels[0]], outputs_[channels[1]]};
+        detail::sanitize_scatter_pair(planes, samples, frames);
+      } else {
+        detail::sanitize_scatter(outputs_[channels[0]], samples, target.stride, frames);
+      }
+    }
+  }
   void latency_changed() noexcept {
     latency_revision_.fetch_add(1);
     if (prepared_.load()) {
@@ -541,8 +590,8 @@ private:
       }
     }
   }
-  ae_result fail(const char *operation, int64_t native,
-                 ae_result result = AE_ERROR_DRIVER_FAILURE) {
+  [[gnu::cold]] ae_result fail(const char *operation, int64_t native,
+                               ae_result result = AE_ERROR_DRIVER_FAILURE) {
     diagnostic_ = {};
     diagnostic_.result = result;
     diagnostic_.native_code = native;
@@ -661,7 +710,7 @@ private:
     }
     return fail("device lookup", 0, AE_ERROR_DEVICE_UNAVAILABLE);
   }
-  ae_result describe(AudioObjectID device, Capabilities &caps, Shape &shape) {
+  [[gnu::cold]] ae_result describe(AudioObjectID device, Capabilities &caps, Shape &shape) {
     caps = {};
     shape = {};
     for (int direction = 0; direction < 2; ++direction) {
@@ -773,10 +822,36 @@ private:
     return AE_OK;
   }
 
+  // Appends the routes of one device buffer and reports whether they include all of its channels.
+  static bool connect(const Stream &stream, uint32_t buffer, const std::vector<uint32_t> &owners,
+                      std::vector<Route> &routes) {
+    const uint32_t *owner = owners.data() + stream.first;
+    bool complete = true;
+    for (uint32_t offset = 0; offset < stream.channels;) {
+      uint32_t width = 0;
+      while (width < 4 && offset + width < stream.channels && owner[offset + width] != kUnrouted) {
+        ++width;
+      }
+      if (width == 0) {
+        complete = false;
+        ++offset;
+        continue;
+      }
+      if (width != 4 && stream.channels != 2) {
+        width = 1;
+      }
+      Route &added = routes.emplace_back(Route{buffer, offset, stream.channels, width, {}});
+      std::copy_n(owner + offset, width, added.channels);
+      offset += width;
+    }
+    return complete;
+  }
+
   ae_result select(const ChannelSelection &selection, const Side &side, uint32_t base,
                    uint32_t limit, std::vector<uint32_t> &map, std::vector<Route> &routes,
-                   std::vector<UInt32> &usage) {
+                   std::vector<UInt32> &usage, uint32_t &covered) {
     usage.assign(side.streams.size(), 0);
+    covered = 0;
     if (selection.mode == AE_CHANNEL_MODE_NONE) {
       return AE_OK;
     }
@@ -790,7 +865,9 @@ private:
     if (map.empty()) {
       return fail("channel selection", 0, AE_ERROR_UNSUPPORTED_CONFIGURATION);
     }
-    for (uint32_t index : map) {
+    std::vector<uint32_t> owners(side.channels, kUnrouted);
+    for (size_t i = 0; i < map.size(); ++i) {
+      const uint32_t index = map[i];
       if (index >= limit) {
         return fail("channel index", index, AE_ERROR_INVALID_ARGUMENT);
       }
@@ -805,15 +882,19 @@ private:
       if (!stream->supported) {
         return fail("sample format", stream->native, AE_ERROR_UNSUPPORTED_CONFIGURATION);
       }
-      const auto buffer = static_cast<uint32_t>(stream - side.streams.begin());
-      routes.push_back({buffer, channel - stream->first, stream->channels});
-      usage[buffer] = 1;
+      usage[static_cast<size_t>(stream - side.streams.begin())] = 1;
+      owners[channel] = static_cast<uint32_t>(i);
+    }
+    for (uint32_t buffer = 0; buffer < side.streams.size(); ++buffer) {
+      if (connect(side.streams[buffer], buffer, owners, routes) && covered == buffer) {
+        ++covered;
+      }
     }
     return AE_OK;
   }
 
-  ae_result combine(const std::string &input_id, const std::string &output_id,
-                    AudioObjectID &device, uint32_t bases[2], uint32_t limits[2]) {
+  [[gnu::cold]] ae_result combine(const std::string &input_id, const std::string &output_id,
+                                  AudioObjectID &device, uint32_t bases[2], uint32_t limits[2]) {
     const std::string *ids[2] = {&input_id, &output_id};
     AudioObjectID parts[2]{};
     uint32_t counts[2][2]{};
@@ -903,7 +984,7 @@ private:
     return AE_OK;
   }
 
-  ae_result open_owned(const OpenRequest &request, ActualFormat &actual) {
+  [[gnu::cold]] ae_result open_owned(const OpenRequest &request, ActualFormat &actual) {
     diagnostic_ = {};
     if (session.test_and_set()) {
       return AE_ERROR_BUSY;
@@ -1012,13 +1093,14 @@ private:
       limits[1] = shape.sides[1].channels;
     }
     std::vector<UInt32> usage[2];
+    uint32_t covered[2]{};
     result = select(request.inputs, shape.sides[0], bases[0], limits[0], actual.input_map,
-                    input_routes_, usage[0]);
+                    input_routes_, usage[0], covered[0]);
     if (result != AE_OK) {
       return result;
     }
     result = select(request.outputs, shape.sides[1], bases[1], limits[1], actual.output_map,
-                    output_routes_, usage[1]);
+                    output_routes_, usage[1], covered[1]);
     if (result != AE_OK) {
       return result;
     }
@@ -1036,8 +1118,9 @@ private:
       }
     }
     maximum_ = maximum;
-    inputs_.resize(input_routes_.size());
-    outputs_.resize(output_routes_.size());
+    covered_ = covered[1];
+    inputs_.resize(actual.input_map.size());
+    outputs_.resize(actual.output_map.size());
     input_storage_.assign(inputs_.size() * maximum_, 0.0f);
     output_storage_.assign(outputs_.size() * maximum_, 0.0f);
     for (size_t i = 0; i < inputs_.size(); ++i) {
@@ -1256,7 +1339,11 @@ private:
   AudioDeviceIOProcID proc_ = nullptr;
   bool owned_ = false;
   ae_diagnostic diagnostic_{};
+  mach_timebase_info_data_t timebase_{};
+  uint64_t tick_frequency_ = 0;
   uint32_t maximum_ = 0;
+  // Number of leading output buffers whose every channel is routed.
+  uint32_t covered_ = 0;
   uint64_t frame_position_ = 0;
   std::vector<Route> input_routes_, output_routes_;
   std::vector<float> input_storage_, output_storage_;

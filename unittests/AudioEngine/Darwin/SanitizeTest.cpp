@@ -97,6 +97,61 @@ void check_scatter(Scatter scatter, size_t stride, size_t frames, size_t seed) {
   AE_CHECK(destination.get(-1) == kSentinel);
 }
 
+// Gathers and scatters width adjacent channels at once, with the last of them ending the frame so
+// that an access past the end of the device buffer is detected.
+void check_group(size_t width, size_t stride, size_t frames, size_t seed) {
+  const size_t offset = stride - width;
+  const size_t samples = frames * stride;
+  Guarded device(samples);
+  Guarded first(frames), second(frames), third(frames), fourth(frames);
+  Guarded *channels[4] = {&third, &first, &fourth, &second};
+  float *planes[4] = {third.data(), first.data(), fourth.data(), second.data()};
+  for (size_t i = 0; i < samples; ++i) {
+    device.set(static_cast<ptrdiff_t>(i), pattern(i, seed));
+  }
+  for (Guarded *channel : channels) {
+    channel->fill(kSentinel);
+  }
+  if (width == 2) {
+    ae::detail::sanitize_gather_pair(device.data(), planes, frames);
+  } else {
+    ae::detail::sanitize_gather_quad(device.data() + offset, stride, planes, frames);
+  }
+  for (size_t channel = 0; channel < 4; ++channel) {
+    for (size_t frame = 0; frame < frames; ++frame) {
+      AE_CHECK(channels[channel]->get(static_cast<ptrdiff_t>(frame)) ==
+               (channel < width ? expected(pattern(frame * stride + offset + channel, seed))
+                                : kSentinel));
+      channels[channel]->set(static_cast<ptrdiff_t>(frame), pattern(frame * 4 + channel, seed));
+    }
+    AE_CHECK(channels[channel]->get(-1) == kSentinel);
+  }
+  device.fill(kSentinel);
+  if (width == 2) {
+    ae::detail::sanitize_scatter_pair(planes, device.data(), frames);
+  } else {
+    ae::detail::sanitize_scatter_quad(planes, device.data() + offset, stride, frames);
+  }
+  for (size_t i = 0; i < samples; ++i) {
+    const size_t position = i % stride;
+    AE_CHECK(device.get(static_cast<ptrdiff_t>(i)) ==
+             (position < offset ? kSentinel
+                                : expected(pattern(i / stride * 4 + position - offset, seed))));
+  }
+  AE_CHECK(device.get(-1) == kSentinel);
+}
+
+void check_groups() {
+  for (size_t frames = 0; frames <= 40; ++frames) {
+    for (size_t seed = 0; seed < 19; ++seed) {
+      check_group(2, 2, frames, seed);
+      for (size_t stride = 4; stride <= 9; ++stride) {
+        check_group(4, stride, frames, seed);
+      }
+    }
+  }
+}
+
 void check_all(Gather gather, Scatter scatter) {
   for (size_t stride = 1; stride <= 9; ++stride) {
     for (size_t frames = 0; frames <= 70; ++frames) {
@@ -121,5 +176,6 @@ int main() {
 #ifdef AUDIO_ENGINE_SANITIZE_ASSEMBLY
   check_all(ae_sanitize_gather, ae_sanitize_scatter);
 #endif
+  check_groups();
   return 0;
 }
